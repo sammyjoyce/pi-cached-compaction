@@ -45,21 +45,36 @@ function entryMessage(entry: SessionEntry): AgentMessage | undefined {
 }
 
 export function trailingMessages(entries: SessionEntry[], transcript: AgentMessage[]): { messages: AgentMessage[] } | { reason: string } {
-	const last = transcript.findLast((message) => message.role !== "system");
+	const lastIndex = transcript.findLastIndex((message) => message.role !== "system");
+	const last = transcript[lastIndex];
 	const index = !last
 		? -1
 		: last.role === "custom"
 			? entries.findIndex((entry) => entry.type === "custom_message" && Date.parse(entry.timestamp) >= last.timestamp && sameMessage(sessionEntryToContextMessages(entry)[0], last))
 			: entries.findLastIndex((entry) => entry.type === "message" && sameMessage(entry.message, last));
 	if (index === -1) return { reason: "its last message is no longer on this branch" };
+	const capturedUpdates = transcript.slice(lastIndex + 1);
 	const messages: AgentMessage[] = [];
 	for (const entry of entries.slice(index + 1)) {
 		const message = entryMessage(entry);
+		if (message?.role === "system" && capturedUpdates.some((sent) => sameMessage(sent, message))) continue;
 		if (message) messages.push(message);
 		else if (entry.type === "compaction" && transcript.some((message) => message.role === "compactionSummary" && message.timestamp === Date.parse(entry.timestamp))) continue;
 		else if (!CONTEXT_FREE_ENTRY_TYPES.has(entry.type)) return { reason: `a ${entry.type} entry came after it` };
 	}
 	return { messages };
+}
+
+// Pi drops the declarations a `prepareLoadout` hook hides from each request, after `context_with_system` has run.
+export function withoutHiddenDeclarations(messages: AgentMessage[], hidden: ReadonlySet<string>): AgentMessage[] {
+	if (hidden.size === 0) return messages;
+	return messages.map((message) => {
+		if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
+		const { toolsAdded, toolsRemoved, ...rest } = message;
+		const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+		const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+		return { ...rest, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed } : {}) };
+	});
 }
 
 function canonical(value: unknown): string {
@@ -80,7 +95,7 @@ function difference(reason: string, captured: string, rebuilt: string): PrefixMi
 	return { reason, captured: captured.slice(from, at + 160), rebuilt: rebuilt.slice(from, at + 160) };
 }
 
-function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheNeutral: ReadonlySet<string>): PrefixMismatch | undefined {
+function verifiedMessages(captured: Payload, rebuilt: Payload, key: string, cacheNeutral: ReadonlySet<string>): unknown[] | PrefixMismatch {
 	for (const field of new Set([...Object.keys(captured), ...Object.keys(rebuilt)])) {
 		if (field === key || OUTPUT_LIMIT_KEYS.has(field) || cacheNeutral.has(field)) continue;
 		const [was, now] = [canonical(captured[field]), canonical(rebuilt[field])];
@@ -97,11 +112,25 @@ function prefixMismatch(captured: Payload, rebuilt: Payload, key: string, cacheN
 		const [was, now] = [canonical(before[index]), canonical(after[index])];
 		if (was !== now) return difference(`message ${index} differs`, was, now);
 	}
-	return undefined;
+
+	// Pi can replace the hidden set after a tool call without notifying extensions.
+	const messages = after.slice(0, end);
+	for (const item of after.slice(end)) {
+		if (isPlainObject(item) && Array.isArray(item.tools) && item.tools.length > 0) {
+			return { reason: "the summary adds tool declarations after the cached request" };
+		}
+		if (isPlainObject(item) && item.role === "system" && Array.isArray(item.content) && item.content.length > 0) {
+			const content = item.content.filter((block) => !isPlainObject(block) || (block.type !== "tool_addition" && block.type !== "tool_removal"));
+			if (content.length > 0) messages.push({ ...item, content });
+		} else messages.push(item);
+	}
+	return messages;
 }
 
 function isTrailingEffort(item: unknown): boolean {
-	return isPlainObject(item) && (item.role === "system" || item.type === "configuration_update");
+	if (!isPlainObject(item)) return false;
+	if (item.type === "configuration_update") return true;
+	return item.role === "system" && isPlainObject(item.output_config) && "effort" in item.output_config;
 }
 
 export function withSharedPrefixCache(payload: Payload, cacheKey: string): Payload {
@@ -129,8 +158,9 @@ export function summaryPayload(
 	const sharedPrefix = shared !== params;
 	const missing = Object.keys(prefix.payload).filter((field) => !(field in shared));
 	const payload = { ...shared, ...Object.fromEntries(missing.map((field) => [field, prefix.payload[field]])) };
-	const mismatch = prefixMismatch(prefix.payload, payload, prefix.key, cacheNeutral);
-	return mismatch ? { ...mismatch, sharedPrefix } : { payload, sharedPrefix };
+	const messages = verifiedMessages(prefix.payload, payload, prefix.key, cacheNeutral);
+	if (!Array.isArray(messages)) return { ...messages, sharedPrefix };
+	return { payload: { ...payload, [prefix.key]: messages }, sharedPrefix };
 }
 
 function messagePreview(message: Message): string | undefined {

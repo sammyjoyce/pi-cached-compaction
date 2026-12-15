@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calculateCost, contentText, type Api, type AssistantMessage, type Model, type Usage } from "@earendil-works/pi-ai";
-import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type NormalizedBuildSystemPromptOptions, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, type CacheState } from "./cache-state.ts";
 import {
@@ -16,6 +16,7 @@ import {
 	summaryPayload,
 	trailingMessages,
 	withKimiLongCache,
+	withoutHiddenDeclarations,
 	withSharedPrefixCache,
 	type CachedPrefix,
 	type Payload,
@@ -94,6 +95,7 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
+	let systemPromptOptions: NormalizedBuildSystemPromptOptions | undefined;
 	let pendingTranscript: AgentMessage[] | undefined;
 	let captured: CapturedRequest | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
@@ -211,8 +213,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		tick();
 	};
 
+	pi.on("before_agent_start", (event) => {
+		// Pi replaces hiddenTools on this object after all handlers have edited selectedTools.
+		systemPromptOptions = event.systemPromptOptions;
+	});
 	pi.on("context_with_system", (event) => {
-		pendingTranscript = [...event.messages];
+		pendingTranscript = withoutHiddenDeclarations([...event.messages], new Set(systemPromptOptions?.hiddenTools));
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const transcript = pendingTranscript;
