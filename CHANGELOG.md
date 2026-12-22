@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Fixed
+- **Summaries that grew until compaction failed** — A summary cut off at the output limit fell back to Pi's compaction, which has no length target and preserves the previous summary, so each one came out longer. The instruction now asks for at most 3,000 words, and a summary that is still cut off is asked for once more at half the length before Pi's compaction runs.
+- **File lists that never shrank** — Every file a session had read or modified was listed in each summary. The summary now lists the 100 of each used last. The full lists stay in the compaction entry's `details`.
 - **Sessions where a tool hides other tools' declarations** — A tool's `prepareLoadout` hook can hide declarations from the model, as Pi's `codemode` does in `"mode": "only"`. Pi drops them from each request after `context_with_system` has run, so in such a session compaction before expiry was cancelled and every other compaction fell back to Pi's, with `request field "tools" differs` or `message N differs`. The summary request now leaves out the declarations that were hidden when the run started.
 
 ## [0.2.0] - 2026-10-23

@@ -4,7 +4,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, normalizeContext, type Model } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
+import { boundedSummary, checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const userBlocks = (text: string, timestamp: number) => ({ role: "user", content: [{ type: "text", text }], timestamp }) as AgentMessage;
@@ -265,9 +265,96 @@ test("a Kimi request gets the 1-hour cache option only when Pi asked for its lon
 test("the summary ends with one set of file lists, merged with the previous compaction's, even when the model copied the old ones", () => {
 	const text = "## Goal\nEdit notes.\n\n<modified-files>\nold.txt\n</modified-files>";
 	const fileOps = { read: new Set(["a.ts", "notes.txt"]), written: new Set<string>(), edited: new Set(["notes.txt"]) };
-	const checkpoint = checkpointSummary(text, fileOps, { readFiles: ["b.ts"], modifiedFiles: ["old.txt"] });
+	const checkpoint = checkpointSummary(text, fileOps, [], { readFiles: ["b.ts"], modifiedFiles: ["old.txt"] });
 
 	assert.equal(checkpoint.summary, "## Goal\nEdit notes.\n\n<read-files>\na.ts\nb.ts\n</read-files>\n\n<modified-files>\nnotes.txt\nold.txt\n</modified-files>");
-	assert.deepEqual(checkpoint.readFiles, ["a.ts", "b.ts"]);
-	assert.deepEqual(checkpoint.modifiedFiles, ["notes.txt", "old.txt"]);
+	assert.deepEqual(new Set(checkpoint.readFiles), new Set(["a.ts", "b.ts"]));
+	assert.deepEqual(new Set(checkpoint.modifiedFiles), new Set(["notes.txt", "old.txt"]));
+});
+
+const toolCalls = (made: [string, string][]) => made.map(([name, path], index) => ({ type: "toolCall", id: `t${index}`, name, arguments: { path } }));
+const fileCalls = (made: [string, string][]) => ({ role: "assistant", content: toolCalls(made), timestamp: 1 }) as unknown as AgentMessage;
+
+test("a long session's summary lists only the files used last, and the full list is still carried to the next compaction", () => {
+	const paths = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(3, "0")}.ts`);
+	const listed = (summary: string) => /<read-files>\n([\s\S]*?)\n<\/read-files>/.exec(summary)?.[1].split("\n") ?? [];
+	const read = (files: string[], previous: unknown) => {
+		const messages = [fileCalls(files.map((path) => ["read", path]))];
+		return checkpointSummary("## Goal\nPort it.", { read: new Set(files), written: new Set(), edited: new Set() }, messages, previous);
+	};
+
+	const first = read(paths("z-old", 90), undefined);
+	assert.equal(listed(first.summary).length, 90);
+
+	const second = read([...paths("a-new", 60), "z-old000.ts"], first);
+	assert.deepEqual(listed(second.summary), [...paths("a-new", 60), "z-old000.ts", ...paths("z-old", 90).slice(-39), "(50 files used earlier are not listed)"]);
+	assert.equal(second.readFiles.length, 150);
+
+	const third = read([], second);
+	assert.deepEqual(listed(third.summary), listed(second.summary));
+});
+
+test("the files used last are the ones the latest file tool calls name, whether the model or a codemode script made the call", () => {
+	const many = Array.from({ length: 100 }, (_, index): [string, string] => ["edit", `many${index}.ts`]);
+	const messages = [
+		fileCalls([["edit", "first.ts"], ...many, ["write", "latest.ts"], ["http_request", "many0.ts"]]),
+		{ role: "toolResult", toolCallId: "s", toolName: "codemode", content: [], isError: false, nestedCalls: { calls: toolCalls([["edit", "first.ts"]]) }, timestamp: 2 } as unknown as AgentMessage,
+	];
+	const fileOps = { read: new Set<string>(), written: new Set(["latest.ts"]), edited: new Set(["first.ts", ...many.map(([, path]) => path)]) };
+
+	const { summary, modifiedFiles } = checkpointSummary("## Goal", fileOps, messages, undefined);
+	assert.deepEqual(modifiedFiles, [...many.map(([, path]) => path), "latest.ts", "first.ts"]);
+	assert.match(summary, /\nlatest\.ts\n/);
+	assert.match(summary, /\nfirst\.ts\n/);
+	assert.match(summary, /\(2 files used earlier are not listed\)/);
+});
+
+test("reading a file modified before the previous compaction counts as using it, and it stays listed as modified", () => {
+	const modifiedFiles = ["old.ts", ...Array.from({ length: 100 }, (_, index) => `many${index}.ts`)];
+	const fileOps = { read: new Set(["old.ts"]), written: new Set<string>(), edited: new Set<string>() };
+	const checkpoint = checkpointSummary("## Goal", fileOps, [fileCalls([["read", "old.ts"]])], { readFiles: [], modifiedFiles });
+	assert.equal(checkpoint.modifiedFiles.at(-1), "old.ts");
+	assert.deepEqual(checkpoint.readFiles, []);
+	assert.match(checkpoint.summary, /<modified-files>\n[\s\S]*\nold\.ts\n/);
+});
+
+const reply = (stopReason: "stop" | "length", output: number) => {
+	const message = fauxAssistantMessage("## Goal", { stopReason });
+	return { ...message, usage: { ...message.usage, output, cacheRead: 1_000, cost: { ...message.usage.cost, total: 0.25 } } };
+};
+
+test("a summary cut off at the output limit is asked for once more at half the length, and both requests are paid for", async () => {
+	const asked: number[] = [];
+	const replies = [reply("length", 13_107), reply("stop", 3_000)];
+	const result = await boundedSummary(13_107, async (maxWords) => {
+		asked.push(maxWords);
+		return replies[asked.length - 1];
+	});
+	assert.deepEqual(asked, [3_000, 1_500]);
+	assert.equal(result.response, replies[1]);
+	assert.equal(result.retried, true);
+	assert.equal(result.usage.output, 16_107);
+	assert.equal(result.usage.cacheRead, 2_000);
+	assert.equal(result.usage.cost.total, 0.5);
+});
+
+test("no second summary is asked for when the first one finished, or when the context left no room for a shorter one", async () => {
+	for (const only of [reply("stop", 4_000), reply("length", 16)]) {
+		let requests = 0;
+		const result = await boundedSummary(13_107, async () => {
+			requests++;
+			return only;
+		});
+		assert.equal(requests, 1);
+		assert.deepEqual(result, { response: only, usage: only.usage, retried: false });
+	}
+});
+
+test("a model with a small output limit is asked for a summary that fits it", async () => {
+	let asked = 0;
+	await boundedSummary(4_000, async (maxWords) => {
+		asked = maxWords;
+		return reply("stop", 900);
+	});
+	assert.equal(asked, 1_000);
 });

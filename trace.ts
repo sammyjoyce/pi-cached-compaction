@@ -30,7 +30,7 @@ export interface CompactTrace {
 	lastRequest?: { secondsAgo: number; messages: number; promptTokens?: number; newMessages: number };
 	cache?: { lifetimeSeconds?: number; source?: string; expiresInSeconds?: number };
 	request?: { thinking: string; bridgeFork: boolean; toolChoiceNone: boolean; sharedPrefix: boolean };
-	response?: { stopReason: string; seconds: number; usage: TraceUsage; summaryChars: number; error?: string };
+	response?: { stopReason: string; seconds: number; usage: TraceUsage; summaryChars: number; retried?: boolean; error?: string };
 	piEstimate?: { input: number; cost: number };
 }
 
@@ -188,6 +188,7 @@ export function traceDetails(record: CompactTrace): string[] {
 		].filter(Boolean);
 		lines.push(`request: thinking ${request.thinking}${extras.map((extra) => `, ${extra}`).join("")}`);
 	}
+	if (response?.retried) lines.push("the first summary hit the output limit, so a shorter one was asked for");
 	if (response?.error) lines.push(`error: ${response.error}`);
 	if (mismatch?.captured !== undefined) lines.push(`last request had: ${mismatch.captured}`, `summary request had: ${mismatch.rebuilt ?? "(nothing)"}`);
 	return lines;
