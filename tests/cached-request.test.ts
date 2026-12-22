@@ -4,7 +4,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, normalizeContext, type Model } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
+import { boundedSummary, checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const userBlocks = (text: string, timestamp: number) => ({ role: "user", content: [{ type: "text", text }], timestamp }) as AgentMessage;
@@ -316,4 +316,45 @@ test("reading a file modified before the previous compaction counts as using it,
 	assert.equal(checkpoint.modifiedFiles.at(-1), "old.ts");
 	assert.deepEqual(checkpoint.readFiles, []);
 	assert.match(checkpoint.summary, /<modified-files>\n[\s\S]*\nold\.ts\n/);
+});
+
+const reply = (stopReason: "stop" | "length", output: number) => {
+	const message = fauxAssistantMessage("## Goal", { stopReason });
+	return { ...message, usage: { ...message.usage, output, cacheRead: 1_000, cost: { ...message.usage.cost, total: 0.25 } } };
+};
+
+test("a summary cut off at the output limit is asked for once more at half the length, and both requests are paid for", async () => {
+	const asked: number[] = [];
+	const replies = [reply("length", 13_107), reply("stop", 3_000)];
+	const result = await boundedSummary(13_107, async (maxWords) => {
+		asked.push(maxWords);
+		return replies[asked.length - 1];
+	});
+	assert.deepEqual(asked, [3_000, 1_500]);
+	assert.equal(result.response, replies[1]);
+	assert.equal(result.retried, true);
+	assert.equal(result.usage.output, 16_107);
+	assert.equal(result.usage.cacheRead, 2_000);
+	assert.equal(result.usage.cost.total, 0.5);
+});
+
+test("no second summary is asked for when the first one finished, or when the context left no room for a shorter one", async () => {
+	for (const only of [reply("stop", 4_000), reply("length", 16)]) {
+		let requests = 0;
+		const result = await boundedSummary(13_107, async () => {
+			requests++;
+			return only;
+		});
+		assert.equal(requests, 1);
+		assert.deepEqual(result, { response: only, usage: only.usage, retried: false });
+	}
+});
+
+test("a model with a small output limit is asked for a summary that fits it", async () => {
+	let asked = 0;
+	await boundedSummary(4_000, async (maxWords) => {
+		asked = maxWords;
+		return reply("stop", 900);
+	});
+	assert.equal(asked, 1_000);
 });

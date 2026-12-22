@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { contentText, type Message } from "@earendil-works/pi-ai";
+import { contentText, type AssistantMessage, type Message, type Usage } from "@earendil-works/pi-ai";
 import {
 	buildSessionProjection,
 	convertToLlm,
@@ -15,6 +15,9 @@ const CONTEXT_FREE_ENTRY_TYPES = new Set(["custom", "label", "session_info", "us
 const MESSAGE_ARRAY_KEYS = ["messages", "input"] as const;
 const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
 const PI_PROMPT_CHARS = 1_200;
+const TARGET_SUMMARY_WORDS = 3_000;
+// Summaries are full of paths and identifiers: GPT spends about 2 output tokens per word on them, Claude 3 to 5.
+const TOKENS_PER_WORD = 4;
 const MAX_LISTED_FILES = 100;
 const FILE_TOOLS = new Set(["read", "write", "edit"]);
 
@@ -201,7 +204,7 @@ export function keptStart(entries: SessionEntry[], firstKeptEntryId: string, con
 	return text ? { text, fromEnd: previews.filter((preview) => preview === text).length, count: previews.length } : undefined;
 }
 
-export function summaryInstruction(kept: KeptStart, customInstructions: string | undefined): string {
+export function summaryInstruction(kept: KeptStart, customInstructions: string | undefined, maxWords: number): string {
 	const repeated = kept.fromEnd > 1 ? ` Several kept messages begin with this text: it is number ${kept.fromEnd} of them, counting back from the end.` : "";
 	const toolCalls = kept.text.includes("[tool call: ") ? " Tool calls are written as [tool call: name arguments]." : "";
 	const focus = customInstructions?.trim() ? `\n\nAdditional focus: ${customInstructions.trim()}` : "";
@@ -216,6 +219,8 @@ ${kept.text}
 Summarize only the messages before it, as if the conversation ended right there. Done lists only work finished before it. Whatever happens from that message on, including its tool calls, their results, and later replies, has not happened as far as your summary knows: leave it out, or list it under Next Steps if it was already planned.
 
 If the conversation starts with an earlier summary, fold it into the new one: keep its facts, move finished items to Done, and update Next Steps.
+
+Keep the whole summary under ${maxWords} words, even if the earlier summary was longer. To make room, merge finished work into one line per outcome and drop details no later step needs. Always keep the user's constraints, open problems, and next steps.
 
 Use this EXACT format:
 
@@ -247,6 +252,41 @@ Use this EXACT format:
 - [Or "(none)" if not applicable]
 
 Keep each section concise. Preserve exact file paths, function names, and error messages. Reply with the summary only, and stop it right before the message that begins with the <kept-start> text.${focus}`;
+}
+
+function addUsage(a: Usage, b: Usage): Usage {
+	return {
+		...b,
+		input: a.input + b.input,
+		output: a.output + b.output,
+		cacheRead: a.cacheRead + b.cacheRead,
+		cacheWrite: a.cacheWrite + b.cacheWrite,
+		cacheWrite1h: a.cacheWrite1h === undefined && b.cacheWrite1h === undefined ? undefined : (a.cacheWrite1h ?? 0) + (b.cacheWrite1h ?? 0),
+		reasoning: a.reasoning === undefined && b.reasoning === undefined ? undefined : (a.reasoning ?? 0) + (b.reasoning ?? 0),
+		totalTokens: a.totalTokens + b.totalTokens,
+		cost: {
+			...b.cost,
+			input: a.cost.input + b.cost.input,
+			output: a.cost.output + b.cost.output,
+			cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+			cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+			total: a.cost.total + b.cost.total,
+		},
+	};
+}
+
+// Pi's own compaction has no length target, so falling back because a summary was too long makes the next one longer still.
+export async function boundedSummary(
+	maxTokens: number,
+	send: (maxWords: number) => Promise<AssistantMessage>,
+): Promise<{ response: AssistantMessage; usage: Usage; retried: boolean }> {
+	const maxWords = Math.min(TARGET_SUMMARY_WORDS, Math.floor(maxTokens / TOKENS_PER_WORD));
+	const first = await send(maxWords);
+	const shorter = Math.floor(maxWords / 2);
+	// A reply cut off before this point ran out of context, not output, and a shorter one would be cut off too.
+	if (first.stopReason !== "length" || first.usage.output < shorter * TOKENS_PER_WORD) return { response: first, usage: first.usage, retried: false };
+	const second = await send(shorter);
+	return { response: second, usage: addUsage(first.usage, second.usage), retried: true };
 }
 
 // Pi's chars/4 estimate is scaled by how the provider counted the summary request's messages.
