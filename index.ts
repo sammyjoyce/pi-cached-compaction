@@ -392,7 +392,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (response.stopReason === "toolUse") return fallBack("the model called a tool instead of writing the summary");
 		if (!summary) return fallBack("the model returned no summary text");
 
-		const checkpoint = checkpointSummary(summary, preparation.fileOps, getLatestCompactionEntry(event.branchEntries)?.details);
+		const checkpoint = checkpointSummary(
+			summary,
+			preparation.fileOps,
+			[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
+			getLatestCompactionEntry(event.branchEntries)?.details,
+		);
 		const promptTokens = response.usage.input + response.usage.cacheRead + response.usage.cacheWrite;
 		if (promptTokens > 0) {
 			const piInput = piCompactionInput(preparation, sent, promptTokens);

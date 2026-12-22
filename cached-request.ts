@@ -15,6 +15,8 @@ const CONTEXT_FREE_ENTRY_TYPES = new Set(["custom", "label", "session_info", "us
 const MESSAGE_ARRAY_KEYS = ["messages", "input"] as const;
 const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
 const PI_PROMPT_CHARS = 1_200;
+const MAX_LISTED_FILES = 100;
+const FILE_TOOLS = new Set(["read", "write", "edit"]);
 
 export type Payload = Record<string, unknown>;
 
@@ -261,21 +263,52 @@ export function piCompactionInput(
 	return Math.ceil((chars / 4) * (sentTokens / estimated));
 }
 
-// Pi carries file lists forward only from its own compactions, so this merges the previous `details`.
-export function checkpointSummary(text: string, fileOps: FileOperations, previousDetails: unknown): { summary: string; readFiles: string[]; modifiedFiles: string[] } {
-	const read = new Set(fileOps.read);
-	const modified = new Set([...fileOps.written, ...fileOps.edited]);
-	if (isPlainObject(previousDetails)) {
-		const { readFiles, modifiedFiles } = previousDetails;
-		if (Array.isArray(readFiles)) for (const file of readFiles) if (typeof file === "string") read.add(file);
-		if (Array.isArray(modifiedFiles)) for (const file of modifiedFiles) if (typeof file === "string") modified.add(file);
+// Pi keeps reads, writes, and edits in separate sets, so only the tool calls show which file was used last.
+function filesByUse(messages: AgentMessage[]): string[] {
+	const files: string[] = [];
+	const add = (tool: string, path: unknown) => {
+		if (FILE_TOOLS.has(tool) && typeof path === "string") files.push(path);
+	};
+	for (const message of messages) {
+		if (message.role === "assistant") {
+			for (const block of message.content) if (block.type === "toolCall") add(block.name, block.arguments.path);
+		} else if (message.role === "toolResult") {
+			for (const call of message.nestedCalls?.calls ?? []) add(call.name, call.arguments?.path);
+		}
 	}
-	const readFiles = [...read].filter((file) => !modified.has(file)).sort();
-	const modifiedFiles = [...modified].sort();
+	return files;
+}
+
+function leastRecentFirst(previous: unknown, current: Iterable<string>, used: string[]): string[] {
+	const files = new Set([...(Array.isArray(previous) ? previous.filter((file) => typeof file === "string") : []), ...current]);
+	for (const file of used) if (files.delete(file)) files.add(file);
+	return [...files];
+}
+
+function fileSection(tag: string, files: string[]): string {
+	if (files.length === 0) return "";
+	const lines = files.slice(-MAX_LISTED_FILES).sort();
+	if (files.length > MAX_LISTED_FILES) lines.push(`(${files.length - MAX_LISTED_FILES} files used earlier are not listed)`);
+	return `<${tag}>\n${lines.join("\n")}\n</${tag}>`;
+}
+
+// Pi carries file lists forward only from its own compactions, so this merges the previous `details`.
+// The summary lists the files used last; `details` keeps every file, least recently used first.
+export function checkpointSummary(
+	text: string,
+	fileOps: FileOperations,
+	summarized: AgentMessage[],
+	previousDetails: unknown,
+): { summary: string; readFiles: string[]; modifiedFiles: string[] } {
+	const used = filesByUse(summarized);
+	const previous = isPlainObject(previousDetails) ? previousDetails : {};
+	const modifiedFiles = leastRecentFirst(previous.modifiedFiles, [...fileOps.written, ...fileOps.edited], used);
+	const modified = new Set(modifiedFiles);
+	const readFiles = leastRecentFirst(previous.readFiles, fileOps.read, used).filter((file) => !modified.has(file));
 	const sections = [
 		text.replace(/<(read-files|modified-files)>[\s\S]*?<\/\1>/g, "").trim(),
-		readFiles.length > 0 ? `<read-files>\n${readFiles.join("\n")}\n</read-files>` : "",
-		modifiedFiles.length > 0 ? `<modified-files>\n${modifiedFiles.join("\n")}\n</modified-files>` : "",
+		fileSection("read-files", readFiles),
+		fileSection("modified-files", modifiedFiles),
 	];
 	return { summary: sections.filter(Boolean).join("\n\n"), readFiles, modifiedFiles };
 }

@@ -197,6 +197,8 @@ If any check fails, Pi's own compaction runs. When compacting before expiry, not
 
 So the instruction quotes the first kept message as the model sees it (and says which repeat it is, if that text appears more than once), says how many messages are kept, and tells the model to write the summary as if the conversation ended before the quoted one. In my repeated tests where Pi's cut fell in the middle of a turn, no summary reported kept work as done. If the first kept message has nothing to quote (only an image, or only thinking), it doesn't guess: Pi's own compaction runs.
 
+**File lists.** Of the files read and the files modified, the summary lists the 100 of each that were used last, and says how many it left out. The compaction entry's `details` keep the full lists.
+
 **Tools during the summary.** On the `openai` provider, the summary request sets `tool_choice: "none"`, which OpenAI keeps out of the cached prefix. Elsewhere changing it costs cache (on Anthropic it drops the message cache), so the model sees your tools and is told not to call them. If it calls one anyway, Pi's own compaction runs. In my tests no model tried.
 
 ## Limitations
