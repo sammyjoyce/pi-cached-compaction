@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { calculateCost, contentText, type Api, type AssistantMessage, type Model, type Usage } from "@earendil-works/pi-ai";
+import { calculateCost, contentText, type Api, type Model, type Usage } from "@earendil-works/pi-ai";
 import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type NormalizedBuildSystemPromptOptions, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, type CacheState } from "./cache-state.ts";
 import {
+	boundedSummary,
 	checkpointSummary,
 	isPlainObject,
 	keptStart,
@@ -326,13 +327,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			expiresInSeconds: cache.expiresAt === undefined ? undefined : Math.round((cache.expiresAt - Date.now()) / 1000),
 		};
 
-		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, [...request.transcript, ...trailing]);
+		const conversation = [...request.transcript, ...trailing];
+		const kept = keptStart(event.branchEntries, preparation.firstKeptEntryId, conversation);
 		if (!kept) return fallBack("no kept message in the request has text to mark where the summary ends");
-		const instruction: AgentMessage = {
-			role: "user",
-			content: [{ type: "text", text: summaryInstruction(kept, event.customInstructions) }],
-			timestamp: Date.now(),
-		};
 
 		let mismatch: PrefixMismatch | undefined;
 		const thinkingLevel = pi.getThinkingLevel();
@@ -343,13 +340,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const requestInfo = { thinking: thinkingLevel, bridgeFork: prefix === undefined, toolChoiceNone: disableTools, sharedPrefix: false };
 		record.request = requestInfo;
 		const started = Date.now();
-		const sent = [...request.transcript, ...trailing, instruction];
-		let response: AssistantMessage;
-		try {
-			response = await ctx.modelRegistry
+		const maxTokens = Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity);
+		let sent = conversation;
+		const requestSummary = (maxWords: number) => {
+			const text = summaryInstruction(kept, event.customInstructions, maxWords);
+			sent = [...conversation, { role: "user", content: [{ type: "text", text }], timestamp: Date.now() }];
+			return ctx.modelRegistry
 				.streamSimple(request.model, { messages: convertToLlm(sent) }, {
 				reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-				maxTokens: Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity),
+				maxTokens,
 				sessionId: ctx.sessionManager.getSessionId(),
 				signal: AbortSignal.any([event.signal, controller.signal]),
 				...(disableTools ? { toolChoice: "none" as const } : {}),
@@ -368,17 +367,23 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 					: { headers: { [FORK_REQUEST_HEADER]: "1" }, cacheRetention: "none" as const }),
 				})
 				.result();
+		};
+		let bounded: Awaited<ReturnType<typeof boundedSummary>>;
+		try {
+			bounded = await boundedSummary(maxTokens, requestSummary);
 		} catch (error) {
 			return fallBack(`the summary request failed: ${error instanceof Error ? error.message : String(error)}`);
 		}
+		const { response, usage, retried } = bounded;
 		// A bridge query that called a tool waits for the result until aborted.
 		if (response.stopReason === "toolUse") controller.abort();
 		const summary = contentText(response.content).trim();
 		record.response = {
 			stopReason: response.stopReason,
 			seconds: (Date.now() - started) / 1000,
-			usage: traceUsage(response.usage),
+			usage: traceUsage(usage),
 			summaryChars: summary.length,
+			retried: retried || undefined,
 			error: mismatch ? undefined : response.errorMessage,
 		};
 
@@ -392,7 +397,12 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (response.stopReason === "toolUse") return fallBack("the model called a tool instead of writing the summary");
 		if (!summary) return fallBack("the model returned no summary text");
 
-		const checkpoint = checkpointSummary(summary, preparation.fileOps, getLatestCompactionEntry(event.branchEntries)?.details);
+		const checkpoint = checkpointSummary(
+			summary,
+			preparation.fileOps,
+			[...preparation.messagesToSummarize, ...preparation.turnPrefixMessages],
+			getLatestCompactionEntry(event.branchEntries)?.details,
+		);
 		const promptTokens = response.usage.input + response.usage.cacheRead + response.usage.cacheWrite;
 		if (promptTokens > 0) {
 			const piInput = piCompactionInput(preparation, sent, promptTokens);
@@ -406,7 +416,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				summary: checkpoint.summary,
 				firstKeptEntryId: preparation.firstKeptEntryId,
 				tokensBefore: preparation.tokensBefore,
-				usage: response.usage,
+				usage,
 				details: { readFiles: checkpoint.readFiles, modifiedFiles: checkpoint.modifiedFiles },
 			},
 		};
